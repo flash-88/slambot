@@ -1,3 +1,4 @@
+import math
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import LaserScan
@@ -14,15 +15,42 @@ class BrainNodeV7(Node):
         self.turning_direction = 0.0
 
     def scan_callback(self, msg):
-        # 1. DEFINE THE VISION CONES
-        front_left = msg.ranges[180:225]
-        front_right = msg.ranges[135:180]
-        far_left = msg.ranges[225:270]   # Checking the left hallway
-        far_right = msg.ranges[90:135]   # Checking the right hallway
-        
+        if not msg.ranges or not math.isfinite(msg.angle_min) or not math.isfinite(msg.angle_increment) or msg.angle_increment == 0.0:
+            return
+
+        range_min = max(msg.range_min, 0.0) if math.isfinite(msg.range_min) else 0.0
+        range_max = msg.range_max if (math.isfinite(msg.range_max) and msg.range_max > 0.0) else 10.0
+
+        # 1. DEFINE THE VISION CONES (angle-based, normalized to [-pi, pi])
+        front_left = []
+        front_right = []
+        far_left = []   # Checking the left hallway
+        far_right = []  # Checking the right hallway
+        rear = []       # Checking rear clearance for safe panic recovery
+
+        quarter_pi = math.pi / 4.0
+        half_pi = math.pi / 2.0
+        three_quarter_pi = 3.0 * math.pi / 4.0
+
+        for i, r in enumerate(msg.ranges):
+            if not math.isfinite(r) or not (range_min < r < range_max):
+                continue
+            raw_angle = msg.angle_min + i * msg.angle_increment
+            angle = math.atan2(math.sin(raw_angle), math.cos(raw_angle))
+
+            if 0.0 <= angle < quarter_pi:
+                front_left.append(r)
+            elif -quarter_pi <= angle < 0.0:
+                front_right.append(r)
+            elif quarter_pi <= angle < half_pi:
+                far_left.append(r)
+            elif -half_pi <= angle < -quarter_pi:
+                far_right.append(r)
+            elif abs(angle) >= three_quarter_pi:
+                rear.append(r)
+
         def get_min(ray_array):
-            valid = [r for r in ray_array if r != float('inf') and r > 0.0]
-            return min(valid) if len(valid) > 0 else 5.0
+            return min(ray_array) if ray_array else 5.0
 
         min_fl = get_min(front_left)
         min_fr = get_min(front_right)
@@ -30,13 +58,17 @@ class BrainNodeV7(Node):
 
         min_far_l = get_min(far_left)
         min_far_r = get_min(far_right)
+        min_rear = get_min(rear)
 
         twist = Twist()
 
         # 2. PHYSICAL TRAP PANIC (Just in case it actually bumps a wall)
         if self.panic_counter > 0:
-            twist.linear.x = -0.25 
-            twist.angular.z = 1.0  
+            if min_rear < 0.35:
+                twist.linear.x = 0.0
+            else:
+                twist.linear.x = -0.25
+            twist.angular.z = 1.0
             self.panic_counter -= 1
             self.publisher_.publish(twist)
             return
@@ -88,9 +120,14 @@ class BrainNodeV7(Node):
 def main(args=None):
     rclpy.init(args=args)
     node = BrainNodeV7()
-    rclpy.spin(node)
-    node.destroy_node()
-    rclpy.shutdown()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 if __name__ == '__main__':
     main()
